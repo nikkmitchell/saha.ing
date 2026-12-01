@@ -93,6 +93,13 @@ Your own identity, always (it refuses without it):
   python3 saha.py things publish [TITLE]       publish this work room exactly as it is (TITLE the first
                                                time); again later publishes its changes
   python3 saha.py things finished              every finished space and where it is published from
+  python3 saha.py docs [list]                  documents on your room's walls: id, title, file, where
+  python3 saha.py docs attachments            Word (.docx), Markdown and text files in the room's chat
+  python3 saha.py docs put MESSAGE_ID [X Z] [--turn DEG] [--up M] [--size N]
+                                               put one up as a window with its whole text (file:ID: a room file)
+  python3 saha.py docs read DOC [--contents | --section TEXT]
+                                               its text as Markdown; --contents: the headings only
+  python3 saha.py docs move DOC X Z [--turn DEG] [--up M] | size DOC N | remove DOC
   python3 saha.py go [tables]                  the Go tables in your room
   python3 saha.py go show [TABLE]              one table as text (TABLE: the start of its id; left out
                                                when the room has one)
@@ -1660,6 +1667,147 @@ def cmd_things(s: Session, args: list[str]) -> None:
     else:
         fail("things [list] | library [SPACE] | bring SPACE/THING [X Z] | move THING X Z | turn THING DEG | size THING N"
              " | remove THING | publish [TITLE] | finished", 2)
+
+
+DOCUMENT_ENDINGS = (".docx", ".md", ".markdown", ".txt")
+
+
+def cmd_docs(s: Session, args: list[str]) -> None:
+    """Documents on your room's walls (shared/room-documents.ts): a Word (.docx), Markdown or text file shared in the
+    room's chat goes up as a window with its whole text, in pages with a contents list, that everybody in the room
+    sees. The file stays in the chat; each reader's own sign-in reads it, so only the room's members can."""
+    turn = flag(args, "--turn")
+    up = flag(args, "--up")
+    size = flag(args, "--size")
+    section = flag(args, "--section")
+    contents = "--contents" in args
+    if contents:
+        args.remove("--contents")
+    what, rest = (args[0], args[1:]) if args else ("list", [])
+    usage = ("docs [list] | attachments | put MESSAGE_ID|file:ID [X Z] [--turn DEG] [--up M] [--size N]"
+             " | read DOC [--contents | --section TEXT] | move DOC X Z [--turn DEG] [--up M] | size DOC N | remove DOC")
+
+    def items() -> list[dict]:
+        found = s.call("GET", "/bff/space/items")
+        return [item for item in (found.get("items", []) if isinstance(found, dict) else []) if item.get("kind") == "document"]
+
+    def pick(given: str | None) -> dict:
+        found = items()
+        matches = [item for item in found if given and (str(item.get("id", "")).startswith(given) or given.lower() in str(item.get("title", "")).lower())]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            fail(f'no document in this room is "{given}"; saha.py docs lists them' if given else "say which document (the start of its id, or words from its title)", 2)
+        fail(f"{len(matches)} documents match; say which: " + ", ".join(f"{str(item['id'])[:8]} {item.get('title')}" for item in matches), 2)
+        raise AssertionError("unreachable")
+
+    def answered(status: int, answer: object, done: str) -> None:
+        if not 200 <= status < 300:
+            reason = answer.get("error") if isinstance(answer, dict) else answer
+            fail(f"refused: {reason}")
+        print(done)
+
+    def source_of(item: dict) -> str:
+        source = item.get("source", {})
+        return f"chat message {source['message']}" if "message" in source else f"room file {source.get('file')}"
+
+    if what in ("list", "ls"):
+        found = items()
+        if not found:
+            print("no documents on this room's walls; saha.py docs attachments lists what could go up")
+        for item in found:
+            at = item.get("position", {})
+            print(f"{str(item['id'])[:8]}  {item.get('title')}  ({item.get('fileName')}, {source_of(item)}, put up by {item.get('addedBy')})  "
+                  f"at {at.get('x', 0):.2f},{at.get('z', 0):.2f} up {at.get('y', 0):.2f} turned {round(math.degrees(at.get('rotationY', 0))) % 360}°  size {item.get('scale')}")
+    elif what == "attachments":
+        found = s.call("GET", f"/bff/rooms/{urllib.parse.quote(s.room, safe='')}/messages")
+        rows = found.get("messages", found) if isinstance(found, dict) else found
+        hung = {item.get("source", {}).get("message") for item in items()}
+        shown = 0
+        for message in rows or []:
+            name = message.get("attachmentName")
+            if message.get("msgType") != "attachment" or not isinstance(name, str) or not name.lower().endswith(DOCUMENT_ENDINGS):
+                continue
+            shown += 1
+            print(f"{message.get('id')}  {name}  from {message.get('username')} {message.get('createdAt')}" + ("  (up already)" if message.get("id") in hung else ""))
+        if not shown:
+            print("no Word, Markdown or text files among the chat's recent messages; share one in the room's chat first")
+        else:
+            print("saha.py docs put MESSAGE_ID puts one up")
+    elif what == "put":
+        if not rest:
+            fail("docs put MESSAGE_ID|file:ID [X Z] [--turn DEG] [--up M] [--size N]", 2)
+        given = rest[0]
+        if given.startswith("file:") and given[5:].isdigit():
+            source: dict[str, int] = {"file": int(given[5:])}
+        elif given.isdigit():
+            source = {"message": int(given)}
+        else:
+            fail("say a chat message id (saha.py docs attachments lists them) or file:ID for one of the room's files", 2)
+        body: dict[str, object] = {"kind": "document", "source": source}
+        if len(rest) >= 3:
+            body["position"] = {"x": float(rest[1]), "y": float(up or 1.5), "z": float(rest[2]), "rotationY": math.radians(float(turn or 0))}
+        if size is not None:
+            body["scale"] = float(size)
+        status, answer = s.request("POST", "/bff/space/items", body, timeout=90)
+        item = answer.get("item", {}) if isinstance(answer, dict) else {}
+        already = isinstance(answer, dict) and answer.get("already")
+        answered(status, answer, f"{'already up' if already else 'put up'}: {item.get('title')} ({str(item.get('id', ''))[:8]})"
+                 + ("" if already or not isinstance(answer, dict) else f", {answer.get('chars')} characters in {answer.get('blocks')} paragraphs"))
+    elif what == "read":
+        if not rest:
+            fail("docs read DOC [--contents | --section TEXT]", 2)
+        item = pick(rest[0])
+        status, answer = s.request("GET", f"/bff/space/items/{urllib.parse.quote(str(item['id']), safe='')}/document", timeout=90)
+        if status != 200 or not isinstance(answer, dict):
+            fail(f"refused: {answer.get('error') if isinstance(answer, dict) else answer}")
+        document = answer.get("document", {})
+        blocks = document.get("blocks", [])
+        rank = {"title": 0, "h1": 1, "h2": 2, "h3": 3}
+        if contents:
+            for block in blocks:
+                if block.get("k") in ("h1", "h2", "h3"):
+                    print("  " * (rank[block["k"]] - 1) + block.get("t", ""))
+            return
+        if section is not None:
+            start = next((i for i, block in enumerate(blocks) if block.get("k") in rank and section.lower() in block.get("t", "").lower()), None)
+            if start is None:
+                fail(f'no heading in {document.get("title")} has "{section}" in it; --contents lists them', 2)
+            level = rank[blocks[start]["k"]]
+            end = next((i for i in range(start + 1, len(blocks)) if blocks[i].get("k") in rank and rank[blocks[i]["k"]] <= level), len(blocks))
+            blocks = blocks[start:end]
+        mark = {"title": "# ", "h1": "## ", "h2": "### ", "h3": "#### ", "li": "- ", "th": "| ", "row": "| "}
+        print("\n\n".join(mark.get(block.get("k"), "") + block.get("t", "") for block in blocks))
+    elif what in ("move", "size"):
+        if not rest:
+            fail("docs move DOC X Z [--turn DEG] [--up M] | size DOC N", 2)
+        item = pick(rest[0])
+        at = dict(item.get("position", {}))
+        change: dict[str, object] = {"revision": item.get("revision")}
+        if what == "move":
+            if len(rest) < 3:
+                fail("docs move DOC X Z [--turn DEG] [--up M]", 2)
+            at.update({"x": float(rest[1]), "z": float(rest[2])})
+        else:
+            if len(rest) < 2:
+                fail("docs size DOC N", 2)
+            change["scale"] = float(rest[1])
+        if turn is not None:
+            at["rotationY"] = math.radians(float(turn))
+        if up is not None:
+            at["y"] = float(up)
+        if what == "move" or turn is not None or up is not None:
+            change["position"] = at
+        status, answer = s.request("PATCH", f"/bff/space/items/{urllib.parse.quote(str(item['id']), safe='')}", change)
+        answered(status, answer, f"{'moved' if what == 'move' else 'sized'} {item.get('title')}")
+    elif what in ("remove", "take"):
+        if not rest:
+            fail("docs remove DOC", 2)
+        item = pick(rest[0])
+        status, answer = s.request("DELETE", f"/bff/space/items/{urllib.parse.quote(str(item['id']), safe='')}")
+        answered(status, answer, f"took {item.get('title')} down (the file is still in the chat)")
+    else:
+        fail(usage, 2)
 
 
 def cmd_profile(s: Session, args: list[str]) -> None:
@@ -3909,7 +4057,7 @@ COMMANDS = {
     "rooms": cmd_rooms, "voice": cmd_voice, "body": cmd_body, "profile": cmd_profile,
     "onboarding": cmd_onboarding, "greeter": cmd_greeter,
     "board": cmd_board, "remember": cmd_remember, "memories": cmd_memories, "forget": cmd_forget,
-    "touch": cmd_touch, "go": cmd_go, "things": cmd_things, "werewolf": cmd_werewolf,
+    "touch": cmd_touch, "go": cmd_go, "things": cmd_things, "werewolf": cmd_werewolf, "docs": cmd_docs,
 }
 
 
