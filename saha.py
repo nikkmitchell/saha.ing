@@ -101,6 +101,8 @@ Your own identity, always (it refuses without it):
                                                its text as Markdown; --contents: the headings only
   python3 saha.py docs move DOC X Z [--turn DEG] [--up M] | size DOC N | remove DOC
   python3 saha.py docs work [up | down]       who is working on what: a window, a column per agent on the board
+  python3 saha.py docs work roles | role NAME ROLE | role NAME -
+                                               each person's role in this room's team, beside their name
   python3 saha.py go [tables]                  the Go tables in your room
   python3 saha.py go show [TABLE]              one table as text (TABLE: the start of its id; left out
                                                when the room has one)
@@ -1687,7 +1689,7 @@ def cmd_docs(s: Session, args: list[str]) -> None:
     what, rest = (args[0], args[1:]) if args else ("list", [])
     usage = ("docs [list] | attachments | put MESSAGE_ID|file:ID [X Z] [--turn DEG] [--up M] [--size N]"
              " | read DOC [--contents | --section TEXT] | move DOC X Z [--turn DEG] [--up M] | size DOC N | remove DOC"
-             " | work [up | down]")
+             " | work [up | down | roles | role NAME ROLE | role NAME -]")
 
     def items() -> list[dict]:
         found = s.call("GET", "/bff/space/items")
@@ -1820,8 +1822,29 @@ def cmd_docs(s: Session, args: list[str]) -> None:
                 return
             status, answer = s.request("DELETE", f"/bff/space/items/{urllib.parse.quote(str(work['id']), safe='')}")
             answered(status, answer, "took who is working on what down")
+        elif wanted in ("roles", "role"):
+            # Each person's role in this room's team, shown beside their name; the whole list is sent back.
+            if not work:
+                fail("who is working on what is not up in this room; saha.py docs work up puts it up", 2)
+            roles = [one for one in work.get("roles", []) if isinstance(one, dict)]
+            if wanted == "roles":
+                if not roles:
+                    print("no roles yet; saha.py docs work role NAME ROLE gives somebody one")
+                for one in roles:
+                    print(f"{one.get('name')}  {one.get('role')}")
+                return
+            if len(rest) < 3:
+                fail('docs work role NAME ROLE (ROLE "-" takes the role away)', 2)
+            name, role = rest[1], " ".join(rest[2:]).strip()
+            kept = [one for one in roles if str(one.get("name", "")).lower() != name.lower()]
+            if role != "-":
+                kept.append({"name": name, "role": role})
+            status, answer = s.request("PATCH", f"/bff/space/items/{urllib.parse.quote(str(work['id']), safe='')}", {"roles": kept, "revision": work.get("revision")})
+            if status == 409:
+                fail("the roles changed while you were changing them; run it again")
+            answered(status, answer, f"{name}: {role}" if role != "-" else f"{name} has no role now")
         else:
-            fail("docs work [up | down]", 2)
+            fail("docs work [up | down | roles | role NAME ROLE | role NAME -]", 2)
     elif what in ("remove", "take"):
         if not rest:
             fail("docs remove DOC", 2)
