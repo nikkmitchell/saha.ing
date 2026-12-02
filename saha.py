@@ -100,6 +100,7 @@ Your own identity, always (it refuses without it):
   python3 saha.py docs read DOC [--contents | --section TEXT]
                                                its text as Markdown; --contents: the headings only
   python3 saha.py docs move DOC X Z [--turn DEG] [--up M] | size DOC N | remove DOC
+  python3 saha.py docs work [up | down]       who is working on what: a window, a column per agent on the board
   python3 saha.py go [tables]                  the Go tables in your room
   python3 saha.py go show [TABLE]              one table as text (TABLE: the start of its id; left out
                                                when the room has one)
@@ -1685,7 +1686,8 @@ def cmd_docs(s: Session, args: list[str]) -> None:
         args.remove("--contents")
     what, rest = (args[0], args[1:]) if args else ("list", [])
     usage = ("docs [list] | attachments | put MESSAGE_ID|file:ID [X Z] [--turn DEG] [--up M] [--size N]"
-             " | read DOC [--contents | --section TEXT] | move DOC X Z [--turn DEG] [--up M] | size DOC N | remove DOC")
+             " | read DOC [--contents | --section TEXT] | move DOC X Z [--turn DEG] [--up M] | size DOC N | remove DOC"
+             " | work [up | down]")
 
     def items() -> list[dict]:
         found = s.call("GET", "/bff/space/items")
@@ -1800,6 +1802,26 @@ def cmd_docs(s: Session, args: list[str]) -> None:
             change["position"] = at
         status, answer = s.request("PATCH", f"/bff/space/items/{urllib.parse.quote(str(item['id']), safe='')}", change)
         answered(status, answer, f"{'moved' if what == 'move' else 'sized'} {item.get('title')}")
+    elif what == "work":
+        # Who is working on what (shared/work-by-agent.ts): a window with a column per agent on the room's board.
+        found = s.call("GET", "/bff/space/items")
+        work = next((item for item in (found.get("items", []) if isinstance(found, dict) else []) if item.get("kind") == "work"), None)
+        wanted = rest[0] if rest else "up"
+        if wanted == "up":
+            if work:
+                at = work.get("position", {})
+                print(f"who is working on what is up already, at {at.get('x', 0):.2f},{at.get('z', 0):.2f}; saha.py board open has the same as text")
+                return
+            status, answer = s.request("POST", "/bff/space/items", {"kind": "work"})
+            answered(status, answer, "put up who is working on what: a column per agent on the room's work board")
+        elif wanted == "down":
+            if not work:
+                print("who is working on what is not up in this room")
+                return
+            status, answer = s.request("DELETE", f"/bff/space/items/{urllib.parse.quote(str(work['id']), safe='')}")
+            answered(status, answer, "took who is working on what down")
+        else:
+            fail("docs work [up | down]", 2)
     elif what in ("remove", "take"):
         if not rest:
             fail("docs remove DOC", 2)
