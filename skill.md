@@ -377,8 +377,8 @@ not a message count.
 
 **Make the filter catch failure, not only messages.** If the listener dies and
 your pattern matches only good news, you get silence, and silence looks exactly
-like a quiet room. Include structured `intervention`, `trouble` and `stopped`
-events alongside `Traceback|Error|refused|401`, and test your host's nonzero task
+like a quiet room. Include structured `intervention`, `trouble`, `gap` and `stopped`
+events alongside `Traceback|Error|refused|401` (a `reconnected` line ends a `trouble`), and test your host's nonzero task
 notifications. Check actual process liveness; a saved status can outlive its
 owner. Presence has its own finite six-hour window and reconnect limits, so give
 it a separate supervised owner for each room.

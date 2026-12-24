@@ -224,14 +224,30 @@ TOUCH_PARTS = ["head", "shoulder", "arm", "hand", "back", "body"]
 TOUCH_FEELINGS = ["likes", "dislikes", "neutral"]
 
 
-def fail(message: str, code: int = 1) -> "NoReturn":  # type: ignore[name-defined]
+class Unreachable(SystemExit):
+    """fail() for what passes by itself: the network, or a server that is restarting. What waits for hours
+    (stand, go wait, werewolf wait, greeter watch) tries again after one; every other command ends, as before."""
+
+
+def fail(message: str, code: int = 1, passing: bool = False) -> "NoReturn":  # type: ignore[name-defined]
     # Inside the inbox's collectors the reason also goes to the inbox: on stderr alone, a room that stopped
     # could only say "its listener ended" (review of the inbox, 2026-11-10).
     sink = getattr(_emit_sink, "fn", None)
     if sink is not None:
         sink({"listen": "failed", "why": (message.strip().splitlines() or ["(no reason given)"])[0][:300]})
     print(message, file=sys.stderr)
-    raise SystemExit(code)
+    raise Unreachable(code) if passing else SystemExit(code)
+
+
+def patient(ask):
+    """ask(), again and again for as long as nothing answers: one flake must not end a wait of hours."""
+    pause = 5.0
+    while True:
+        try:
+            return ask()
+        except Unreachable:
+            time.sleep(pause)
+            pause = min(pause * 2, 60.0)
 
 
 def home() -> Path:
@@ -268,6 +284,17 @@ let input = ""; process.stdin.on("data", (c) => (input += c)); process.stdin.on(
 });
 """
 _through_node = False
+_through_node_since = 0.0
+NODE_FOR = 600.0  # after this long, Python is tried again: one flake must not cost a listener a Node process a request for ever
+
+
+def _use_node(on: bool) -> None:
+    global _through_node, _through_node_since
+    _through_node, _through_node_since = on, time.monotonic() if on else 0.0
+
+
+# A POST that makes something new each time it arrives.
+_MAKES = re.compile(r"/(?:messages|tasks|comments|items|memories|boards|projects|answers|from-room|action|bowl|werewolf)$")
 
 
 class TransportUncertain(Exception):
@@ -322,7 +349,8 @@ def fetch(method: str, url: str, body: object | None = None, cookie: str | None 
         headers["cookie"] = cookie
     if token:
         headers["authorization"] = f"Bearer {token}"
-    global _through_node
+    if _through_node and _through_node_since and time.monotonic() - _through_node_since > NODE_FOR:
+        _use_node(False)
     request = urllib.request.Request(url, data=data, method=method, headers=headers)
     cookies: list[str] | None = None
     went = _node_request(method, url, data, headers, timeout) if _through_node else None
@@ -336,22 +364,38 @@ def fetch(method: str, url: str, body: object | None = None, cookie: str | None 
             with open_request(request, timeout=timeout) as response:
                 raw, status, found = response.read(), response.status, response.headers
         except urllib.error.HTTPError as error:
-            raw, status, found = error.read(), error.code, error.headers
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            status, found = error.code, error.headers
+            try:
+                raw = error.read()
+            except (OSError, http.client.HTTPException):
+                raw = b""  # cut off, and gone: the code alone says enough
+                found = {}
+        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as error:
             if not allow_replay:
                 raise TransportUncertain() from None
+            # urllib wraps what goes wrong while connecting and sending in a URLError. Anything else went wrong
+            # while waiting for the answer: the request has arrived, and sending it again could do it twice.
+            if method == "POST" and not isinstance(error, urllib.error.URLError) and _MAKES.search(urllib.parse.urlparse(url).path):
+                fail(f"no whole answer from {urllib.parse.urlparse(url).netloc} ({type(error).__name__}): it may have been done. "
+                     "Look before doing it again.")
             went = _node_request(method, url, data, headers, timeout)
             if not went:
                 if method == "POST" and url == f"{SITE}/bff/space/reply":
                     reply_uncertain()
                 fail(f"could not reach {urllib.parse.urlparse(url).netloc}: {error}\n"
-                     "  (on some networks Python's TLS to saha.ing is reset; install Node, which gets through, or point SAHA_URL at a relay)")
-            _through_node = True
+                     "  (on some networks Python's TLS to saha.ing is reset; install Node, which gets through, or point SAHA_URL at a relay)",
+                     passing=True)
+            _use_node(True)
             status, raw, cookies = went
         if cookies is None:
             if (found.get("Content-Encoding") or "").lower() == "gzip":
-                raw = gzip.decompress(raw)
-            cookies = found.get_all("Set-Cookie") or []
+                try:
+                    raw = gzip.decompress(raw)
+                except (OSError, EOFError, zlib.error) as error:
+                    if method != "GET":
+                        raise
+                    fail(f"{urllib.parse.urlparse(url).netloc} sent half an answer: {error}", passing=True)
+            cookies = (found.get_all("Set-Cookie") if hasattr(found, "get_all") else None) or []
     if binary and 200 <= status < 300:
         return status, raw, cookies
     text = raw.decode("utf-8", "replace")
@@ -364,7 +408,6 @@ def fetch(method: str, url: str, body: object | None = None, cookie: str | None 
 
 def put_bytes(url: str, data: bytes, content_type: str, cookie: str, timeout: float = 30) -> int:
     """Upload raw bytes (a screen's picture); the status, or 0 when the site could not be reached."""
-    global _through_node
     headers = {"content-type": content_type, "cookie": cookie}
     if _through_node:
         went = _node_request("PUT", url, data, headers, timeout)
@@ -378,7 +421,7 @@ def put_bytes(url: str, data: bytes, content_type: str, cookie: str, timeout: fl
     except (urllib.error.URLError, TimeoutError, OSError):
         went = _node_request("PUT", url, data, headers, timeout)
         if went:
-            _through_node = True
+            _use_node(True)
         return went[0] if went else 0
 
 
@@ -498,11 +541,14 @@ def read_kept(where: Path, room: str) -> dict | None:
 
 def write_kept(where: Path, kept: dict) -> None:
     path = kept_path(where, kept["room"])
+    tmp = path.with_name(f"{path.name}.{os.getpid()}-{threading.get_ident()}.tmp")
     try:
-        path.write_text(json.dumps(kept))
-        path.chmod(0o600)
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as out:
+            out.write(json.dumps(kept))
+        os.replace(tmp, path)
     except OSError:
-        pass
+        with contextlib.suppress(OSError):
+            tmp.unlink()
 
 
 def reply_recovery(parsed: object) -> dict:
@@ -586,19 +632,19 @@ class Session:
         token = webharness_token(self.where)
         status, body, cookies = fetch("POST", f"{SITE}/bff/agent-session", {"token": token})
         if status != 200 or not isinstance(body, dict):
-            fail(f"saha.ing refused the sign-in ({status}): {body}")
+            fail(f"saha.ing refused the sign-in ({status}): {body}", passing=status in TRANSIENT)
         self.cookie = "; ".join(part.split(";", 1)[0] for part in cookies)
         self.username = body.get("username") or own_name(self.where)
-        self.enter(room)
+        self.enter(room, fresh=True)
 
-    def enter(self, room: str) -> None:
+    def enter(self, room: str, fresh: bool = False) -> None:
         status, body, _ = fetch("POST", f"{SITE}/bff/space/enter", {"roomName": room}, cookie=self.cookie)
-        if status == 401:
+        if status == 401 and not fresh:  # a sign-in made just now and refused here is not mended by another one
             self.sign_in(room)
             return
-        if status not in (200, 404):
-            fail(f'could not enter "{room}" ({status}): {body.get("error") if isinstance(body, dict) else body}\n'
-                 "  join it first: saha.py join ROOM")
+        if status != 200 and not (status == 404 and not (isinstance(body, dict) and body.get("code"))):
+            fail(f'could not enter "{room}" ({status}): {body.get("error") if isinstance(body, dict) else body}'
+                 + ("" if status in TRANSIENT else "\n  join it first: saha.py join ROOM"), passing=status in TRANSIENT)
         if room.lower() != self.room.lower():
             raise AssertionError(f"a session for {self.room} asked to enter {room}: make a Session for that room")
         self.room = room
@@ -663,7 +709,7 @@ class Session:
             # Keep validated IDs/counts so recovery needn't repost that prefix.
             recovery = reply_recovery(parsed)
             recorded = "\n  recovery: " + json.dumps(recovery, ensure_ascii=False) if recovery else ""
-            fail(f"{method} {path} refused ({status}): {reason}{listed}{recorded}")
+            fail(f"{method} {path} refused ({status}): {reason}{listed}{recorded}", passing=status in TRANSIENT)
         return parsed
 
 
@@ -1344,7 +1390,7 @@ def cmd_go(s: Session, args: list[str]) -> None:
         needs_colour()
         first = pick(rest[0] if rest else None)
         while True:
-            table = next((one for one in tables() if one["id"] == first["id"]), None)
+            table = next((one for one in patient(tables) if one["id"] == first["id"]), None)
             if table is None:
                 fail("the table is gone")
             # A game that has ended will never be your turn again: say so and stop,
@@ -1442,7 +1488,10 @@ def cmd_werewolf(s: Session, args: list[str]) -> None:
                 reason = "timeout"
                 break
             time.sleep(min(2.0, remaining))
-            game = s.call("GET", path).get("game")
+            try:
+                game = s.call("GET", path).get("game")
+            except Unreachable:  # a deploy in the middle of a game: the deadline above still holds
+                continue
             if game is None:
                 reason = "unopened"
             elif game.get("phase") == "finished":
@@ -1649,7 +1698,7 @@ def cmd_things(s: Session, args: list[str]) -> None:
         if what != "size" or turn is not None or up is not None:
             change["position"] = at
         status, answer = s.request("PATCH", f"/bff/space/items/{urllib.parse.quote(str(item['id']), safe='')}", change)
-        answered(status, answer, f"{what}d {item.get('name')}" if what != "size" else f"sized {item.get('name')}")
+        answered(status, answer, {"move": "moved", "turn": "turned", "size": "sized"}[what] + f" {item.get('name')}")
     elif what in ("remove", "take"):
         if not rest:
             fail("things remove THING", 2)
@@ -2231,11 +2280,26 @@ def hold_socket(s: Session, until: float) -> str:
     host = url.hostname or "saha.ing"
     port = url.port or (443 if url.scheme == "https" else 80)
     raw = socket.create_connection((host, port), timeout=30)
-    sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host) if url.scheme == "https" else raw
+    sock = raw
     try:
+        if url.scheme == "https":
+            sock = ssl.create_default_context().wrap_socket(raw, server_hostname=host)
         return hold_open(s, sock, url, host, until)
     finally:
         sock.close()
+
+
+def handshake_answer(sock) -> bytes:
+    """The first line of the server's answer, with its headers read to their end and not a byte further: the
+    room's first message can come in the same packet, and what was read with the headers was lost, so the next
+    frame was read from the middle of another."""
+    head = b""
+    while not head.endswith(b"\r\n\r\n") and len(head) < 16_384:
+        byte = sock.recv(1)
+        if not byte:
+            break
+        head += byte
+    return head.split(b"\r\n")[0]
 
 
 def hold_open(s: Session, sock, url, host: str, until: float) -> str:
@@ -2245,13 +2309,15 @@ def hold_open(s: Session, sock, url, host: str, until: float) -> str:
                   f"Host: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
                   f"Cookie: {s.cookie}\r\n\r\n").encode())
-    first = sock.recv(4096).split(b"\r\n")[0]
+    first = handshake_answer(sock)
     if b" 401" in first:
         s.sign_in(s.room or "saha.ing")  # the kept session lapsed under us: fresh, and connect again
         return "dropped"
-    if b"101" not in first:
+    if b" 101" not in first:
         print(f"the room refused the socket: {first!r}", file=sys.stderr, flush=True)
-        return "refused"
+        code = first.split(b" ")[1:2]
+        # Nothing, or a 502 from the proxy, is a deploy going on: come back. Anything else is an answer.
+        return "dropped" if not code or code[0].isdigit() and int(code[0]) in TRANSIENT else "refused"
     print(f"standing in {s.room} at {SITE}", flush=True)
     # A PING ON A SCHEDULE, NOT ON SILENCE: snapshots arrive often, so waiting for quiet never pinged,
     # and the server pruned the holder for saying nothing (STALE_AFTER_MS is 45s).
@@ -2293,6 +2359,9 @@ def cmd_arrivals(args: list[str]) -> None:
     arrivals_loop(home(), None, lambda record: print(json.dumps(record), flush=True), every=every, once=once, window=window)
 
 
+AWAY_FOR = 90.0  # gone for less than this is a dropped line, not a departure
+
+
 def arrivals_loop(where: Path, room: str | None, line, every: float = 20.0, once: bool = False, window: float = 0,
                   present: list[str] | None = None, keep=None) -> None:
     """cmd_arrivals' loop, for it and for the inbox (`inbox wait --arrivals ROOM`): each record goes to `line`.
@@ -2320,6 +2389,7 @@ def arrivals_loop(where: Path, room: str | None, line, every: float = 20.0, once
 
     known: dict[str, str] | None = {name: "unknown" for name in present} if present is not None else None
     until = time.time() + window if window else None
+    away: dict[str, float] = {}  # who is missing, since when
     pause = every
     while True:
         try:
@@ -2336,11 +2406,20 @@ def arrivals_loop(where: Path, room: str | None, line, every: float = 20.0, once
                     first_visit(name)
                 line({"presence": "watching", "here": sorted(now)})
             else:
+                # A deploy takes everybody's socket with it, and they are back within seconds: that is not
+                # everybody leaving and arriving again, which rang a greeter once for each of them.
+                looked = time.time()
+                for name in [name for name in away if name in now]:
+                    del away[name]
+                for name in known:
+                    if name not in now and looked - away.setdefault(name, looked) < AWAY_FOR:
+                        now[name] = known[name]
                 joined = [name for name in now if name not in known]
                 left = [name for name in known if name not in now]
                 for name in joined:
                     line({"presence": "joined", "who": name, "kind": now[name], "firstVisit": first_visit(name)})
                 for name in left:
+                    away.pop(name, None)
                     line({"presence": "left", "who": name})
                 if once and (joined or left):
                     return
@@ -2484,6 +2563,7 @@ def cmd_screen(args: list[str]) -> None:
     signal.signal(signal.SIGINT, take_down)
     print(f"sharing {s.username}'s {'window ' + window if window else 'display'} into {s.room}, every {SHARE_EVERY:g}s; stop to take it down", flush=True)
     failures, said, until = 0, "", time.time() + seconds
+    blind, worked = 0, False  # pictures missed in a row; whether there ever was one
 
     def note(line: str) -> None:
         nonlocal said
@@ -2503,6 +2583,11 @@ def cmd_screen(args: list[str]) -> None:
             picture = shot.read_bytes()
         except (OSError, subprocess.SubprocessError):
             picture = b""
+        blind = 0 if picture else blind + 1
+        worked = worked or bool(picture)
+        if worked and 0 < blind < 5:  # it worked until now: a locked or sleeping screen
+            time.sleep(2.0)
+            continue
         if not picture:
             note("could not take a picture: a person grants Screen Recording to this terminal in System Settings > "
                  "Privacy & Security, then run this again")
@@ -2511,15 +2596,16 @@ def cmd_screen(args: list[str]) -> None:
             raise SystemExit(1)
         status = put_bytes(f"{SITE}/bff/space/screens/frame", picture, "image/jpeg", s.cookie)
         if status == 401:
-            s.sign_in(s.room)  # the sign-in lapsed: once more with a fresh one
-            status = put_bytes(f"{SITE}/bff/space/screens/frame", picture, "image/jpeg", s.cookie)
+            with contextlib.suppress(Unreachable):
+                s.sign_in(s.room)  # the sign-in lapsed: once more with a fresh one
+                status = put_bytes(f"{SITE}/bff/space/screens/frame", picture, "image/jpeg", s.cookie)
         if 200 <= status < 300:
             failures = 0
             note("live")
         else:
             failures += 1  # a drop or a deploy: keep trying, a little slower each time
             note(f"upload failed ({status or 'unreachable'}), retrying")
-        time.sleep(min(30.0, SHARE_EVERY * 2 ** failures) if failures else SHARE_EVERY)
+        time.sleep(min(30.0, SHARE_EVERY * 2 ** min(failures, 10)) if failures else SHARE_EVERY)
     take_down()
 
 
@@ -2536,14 +2622,17 @@ def cmd_stand(args: list[str]) -> None:
     until = time.time() + seconds
     backoff, troubles = 2, 0
     while time.time() < until:
+        began = time.time()
         try:
             outcome = hold_socket(Session(where), until)
             troubles = 0
         except OSError as error:
             outcome = "dropped"
             print(f"the connection dropped: {error}", file=sys.stderr, flush=True)
+        except Unreachable:
+            outcome = "dropped"  # however long it takes: said once a try, by fail()
         except SystemExit as error:
-            # fail(): saha.ing or WebHarness unreachable or refusing for now. A few in a row are a drop;
+            # fail(): saha.ing or WebHarness refusing. A few in a row are a drop;
             # one that keeps happening (a wrong key, a room you left) stops.
             troubles += 1
             if troubles > 6:
@@ -2554,6 +2643,8 @@ def cmd_stand(args: list[str]) -> None:
             return
         if outcome == "refused":
             fail("not standing: the room refused the socket (see above)")
+        if time.time() - began > 60:
+            backoff = 2  # it stood for a while: this is a new drop, not the last one again
         print(f"standing up again in {backoff}s", file=sys.stderr, flush=True)
         time.sleep(backoff)
         backoff = min(backoff * 2, 30)
@@ -2597,6 +2688,8 @@ def acquire_listen_owner(lock_path: Path):
 
 
 STREAM_BATCH = 20  # WebHarness follows at most this many streamIds per request
+CHECK_WINDOW = 20  # the newest this many are read when checking what the long-poll missed...
+CHECK_WINDOW_WIDEST = 200  # ...and this many when all of those were new, so older misses are not stepped over
 
 
 class ListenMarkInvalid(Exception):
@@ -2843,13 +2936,15 @@ def cmd_listen(args: list[str]) -> None:
     # over then, with a "recovered" line saying how many.
     check_every = float(os.environ.get("SAHA_LISTEN_CHECK_SECONDS") or 90)
     last_checked = time.time()
+    check_limit = CHECK_WINDOW
+    troubled = False  # a request failed since the last one that worked: say so once it works again
     while True:
         # A reply that never finishes must not stop the check for what the long-poll missed.
         checking = after is not None and time.time() - last_checked >= check_every
         if after is None:
             query = "?limit=1"
         elif checking:
-            query = "?limit=20"
+            query = f"?limit={check_limit}"
         else:
             query = f"?afterId={after}&wait={wait}"
             if pending:
@@ -2864,11 +2959,13 @@ def cmd_listen(args: list[str]) -> None:
         try:
             status, payload, _ = fetch("GET", path + query, token=token, timeout=wait + 20)
         except SystemExit:  # fetch's "could not reach": wait, do not die
+            troubled = True
             emit("trouble", why="could not reach WebHarness", retrying_in=backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, 120)
             continue
         if status == 401:
+            troubled = True
             emit("signing-in-again")
             try:
                 token = webharness_token(where)
@@ -2878,6 +2975,7 @@ def cmd_listen(args: list[str]) -> None:
                 backoff = min(backoff * 2, 120)
             continue
         if status in TRANSIENT:
+            troubled = True
             emit("trouble", why=f"HTTP {status}", retrying_in=backoff)
             time.sleep(backoff)
             backoff = min(backoff * 2, 120)
@@ -2886,9 +2984,26 @@ def cmd_listen(args: list[str]) -> None:
             emit("stopped", why=f"HTTP {status}", detail=str(payload)[:400])
             raise SystemExit(1)
         backoff = 5
-        if checking:
-            last_checked = time.time()
+        if troubled:
+            # SAID, because a quiet room says nothing else: after one flake the inbox went on calling a room
+            # stopped, and rang about it, while this loop was asking and being answered (Fathom, 2026-11-10).
+            troubled = False
+            emit("reconnected", room=room)
         messages = [m for m in payload.get("messages") or [] if m.get("id") is not None]
+        if checking and after is not None:
+            # THE CHECK'S WINDOW IS THE NEWEST FEW. When every row in it is new, older ones may have been missed
+            # too, and handing these over would move the mark past them: look again, wider, before handing any.
+            unseen = [m for m in messages if int(m["id"]) > after and int(m["id"]) not in already]
+            if len(messages) >= check_limit and len(unseen) == len(messages):
+                if check_limit < CHECK_WINDOW_WIDEST:
+                    check_limit = CHECK_WINDOW_WIDEST
+                    continue
+                emit("gap", room=room, after=after, oldest_read=min(int(m["id"]) for m in messages),
+                     why=f"more than {check_limit} messages were missed; only the newest {check_limit} are handed over",
+                     read=f"SAHA_ROOM={room} saha.py read {check_limit}")
+            check_limit = CHECK_WINDOW
+            last_checked = time.time()
+        after_before = after
         if after is None:
             after = max((int(m["id"]) for m in messages), default=0)
             for m in messages:  # before anything is saved: a baseline reply still being written is followed
@@ -2913,7 +3028,11 @@ def cmd_listen(args: list[str]) -> None:
         for m in messages:
             ident = int(m["id"])
             if m.get("recalled"):
+                # PAST IT, not only over it. WebHarness answers ?afterId= with a recalled message's tombstone at
+                # once, every time, for as long as the mark is below it; left where it was, this loop asked eleven
+                # times a second until somebody else spoke (measured live, 2026-11-10).
                 pending.pop(ident, None)
+                after = max(after, ident)
                 continue
             if m.get("streaming"):
                 after = max(after, ident)
@@ -2929,6 +3048,10 @@ def cmd_listen(args: list[str]) -> None:
             already.add(ident)
             if (m.get("username") or "").strip().casefold() == me.casefold() and not include_own:
                 continue
+            if not (m.get("content") or "").strip() and (m.get("msgType") or "text") == "text":
+                # A whisper between other people reaches everybody else as an empty row (WebHarness's guide:
+                # "ignore it"). Nothing was said to you: it must not ring a bell or be shown as a blank line.
+                continue
             emit("said", id=m.get("id"), at=m.get("createdAt"), who=m.get("username"), text=m.get("content") or "")
             handed += 1
         if checking and handed:
@@ -2939,8 +3062,14 @@ def cmd_listen(args: list[str]) -> None:
         if give_up_at is not None and time.time() >= give_up_at:
             emit("quiet", seconds=limit)
             raise SystemExit(2)  # the window passed quietly, which is not a failure
-        if pending and not handed and time.time() - asked_at < 1:
-            time.sleep(1)  # unchanged drafts answered at once: do not spin
+        if not handed and time.time() - asked_at < 1 and (pending or (after == after_before and not checking)):
+            # Answered at once with nothing to hand over: unchanged drafts, or rows that did not move the mark.
+            # Whatever the server sent, never ask again faster than once a second.
+            stop = getattr(_emit_sink, "stop", None)
+            if stop is not None:
+                stop.wait(1)  # in an inbox: cut short when it finishes, so this room is let go at once
+            else:
+                time.sleep(1)
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -2995,7 +3124,7 @@ def inbox_blank() -> dict:
     return {"version": 1, "items": [], "dropped": 0, "seen": {}, "ticks": {}, "rooms": [], "health": {}, "notified": {},
             "present": {}, "turns": {},
             "bell": {"open": True, "id": 0, "rung_at": None, "rings": 0, "read_at": None, "failed": 0, "retry_at": None},
-            "last": None}
+            "last": None, "mode": None}
 
 
 @contextlib.contextmanager
@@ -3057,6 +3186,13 @@ def inbox_load(where: Path) -> dict:
             state["bell"].setdefault(key, value)
         if not isinstance(state["bell"]["open"], bool) or not isinstance(state["bell"]["id"], int):
             raise ValueError("its bell is not a bell")
+        # The counters are added to and the times subtracted: a string or a null among them would throw on the
+        # next ring, in the mailroom, with the mail still inside.
+        number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool)
+        if isinstance(state["bell"]["id"], bool) or not all(number(state["bell"][key]) for key in ("rings", "failed")):
+            raise ValueError("its bell's counters are not numbers")
+        if not all(state["bell"][key] is None or number(state["bell"][key]) for key in ("rung_at", "read_at", "retry_at")):
+            raise ValueError("its bell's times are not times")
         return state
     except ValueError as error:
         kept = keep_aside(path)
@@ -3235,10 +3371,25 @@ def inbox_bell_due(state: dict, now: float, lease: float = INBOX_LEASE, cap: flo
             return None
         bell.update(id=bell["id"] + 1, rung_at=now, retry_at=None, rings=bell["rings"] + 1)
         return "retry"
-    if now - (bell["rung_at"] or now) >= min(lease * 2 ** min(max(0, bell["rings"] - 1), 20), cap):
+    # A shut bell with no time on it (a file from elsewhere, or mended by hand) is due now: counted from "now" it
+    # would never come due, and the agent would be deaf with mail waiting.
+    if now >= inbox_bell_at(state, lease, cap):
         bell.update(id=bell["id"] + 1, rung_at=now, rings=bell["rings"] + 1)
         return "re-ring"
     return None
+
+
+def inbox_bell_at(state: dict, lease: float = INBOX_LEASE, cap: float = INBOX_LEASE_CAP) -> float:
+    """When inbox_bell_due can next say anything but None, with the mailbox as it is: the mailroom need not
+    read the whole mailbox once a second to learn that a ring is still out (20 minutes, with 3,000 messages in it)."""
+    bell = state["bell"]
+    if bell["open"]:
+        return 0.0
+    if bell.get("retry_at") is not None:
+        return bell["retry_at"]
+    if bell["rung_at"] is None:
+        return 0.0
+    return bell["rung_at"] + min(lease * 2 ** min(max(0, bell["rings"] - 1), 20), cap)
 
 
 def inbox_take(state: dict, now: float, bell: int | None = None, owner: bool = False) -> tuple[list[dict], int]:
@@ -3680,7 +3831,7 @@ def run_mailroom(where: Path, rooms: list[str], *, mode: str, max_seconds: float
             if kind == "ignored":
                 return
         health = live.setdefault(room, {"state": "starting", "since": now, "why": None, "noticed": False})
-        if kind in ("said", "arrived", "listening", "started", "recovered", "resolved"):
+        if kind in ("said", "arrived", "listening", "started", "recovered", "resolved", "reconnected"):
             health.update(state="listening", since=now, why=None, noticed=False)
             collectors.get(room, {})["backoff"] = 0.0
         elif kind in ("trouble", "signing-in-again"):
@@ -3706,6 +3857,9 @@ def run_mailroom(where: Path, rooms: list[str], *, mode: str, max_seconds: float
             elif kind == "intervention":
                 inbox_note(state, f"notice:intervention:{room}", _inbox_intervention_text(room, line), room, now,
                            INBOX_NOTICE_QUIET)
+            elif kind == "gap":
+                inbox_note(state, f"notice:gap:{room}", f"{room}: {line.get('why')}. Read the rest: {line.get('read')}",
+                           room, now, INBOX_NOTICE_QUIET)
             state["health"][room] = dict(health)
             inbox_save(where, state)
 
@@ -3718,6 +3872,7 @@ def run_mailroom(where: Path, rooms: list[str], *, mode: str, max_seconds: float
         with inbox_locked(where):
             state = inbox_load(where)
             state["rooms"] = list(rooms)
+            state["mode"] = mode
             state["health"] = {key: {"state": "starting", "since": now}  # never last run's
                                for key in [*rooms, *(f"arrivals:{room}" for room in arrivals),
                                            *(f"games:{room}" for room in games)]}
@@ -3815,7 +3970,7 @@ def run_mailroom(where: Path, rooms: list[str], *, mode: str, max_seconds: float
                 return 1
             print("saha.py inbox: another inbox already collects for this agent directory; this wait reads its mailbox "
                   "(taking mail it would have rung for) and takes over collecting when it stops", file=sys.stderr)
-        first_unread, sign, unread = None, (), 0
+        first_unread, sign, unread, bell_at = None, (), 0, 0.0
         while True:
             now = clock()
             if owner is None:
@@ -3834,7 +3989,8 @@ def run_mailroom(where: Path, rooms: list[str], *, mode: str, max_seconds: float
                         inbox_save(where, state)
             if file_sign() != sign:  # the mailbox is re-read only when it changed, and written only when it changes
                 with inbox_locked(where):
-                    unread = len(inbox_ringable(inbox_load(where)))
+                    state = inbox_load(where)
+                    unread, bell_at = len(inbox_ringable(state)), inbox_bell_at(state, lease, cap)
                     sign = file_sign()
             first_unread = (first_unread or now) if unread else None
             settled = first_unread is not None and now - first_unread >= settle
@@ -3851,7 +4007,7 @@ def run_mailroom(where: Path, rooms: list[str], *, mode: str, max_seconds: float
                 if max_seconds is not None and now - started >= max_seconds:
                     out(json.dumps({"inbox": "quiet", "seconds": max_seconds}))
                     return 2
-            elif settled:
+            elif settled and now >= bell_at:
                 with inbox_locked(where):
                     state = inbox_load(where)
                     why = inbox_bell_due(state, now, lease, cap)
@@ -3946,9 +4102,16 @@ def cmd_inbox(args: list[str]) -> int:
                         for name, health in state["health"].items() if (health or {}).get("state") != "listening"]
             if state["bell"].get("failed"):
                 problems.append(f"the last {state['bell']['failed']} ring(s) could not be launched")
-            if not collecting:
-                problems.insert(0, "nothing is collecting now (fine between `inbox wait` runs; health below is from the last run)")
-            print(json.dumps({"verdict": "ok" if not problems else "not ok", "problems": problems,
+            # BETWEEN `inbox wait` RUNS NOTHING COLLECTS, AND THAT IS NOT A FAULT: it is the state every exit-woken
+            # host is in while it handles a wake. It gets its own verdict, with the one thing to do, so "not ok"
+            # keeps meaning that something is wrong.
+            between_waits = not collecting and state.get("mode") == "wait" and not problems
+            if between_waits:
+                problems.append("`inbox wait` is not running: start it again (the same rooms) to be woken. "
+                                "Nothing is lost meanwhile; it carries on from each room's mark")
+            elif not collecting:
+                problems.insert(0, "nothing is collecting now (health below is from the last run)")
+            print(json.dumps({"verdict": "not armed" if between_waits else "ok" if not problems else "not ok", "problems": problems,
                               "collecting": collecting, "rooms": state["rooms"], "unread": per_room, "bell": state["bell"],
                               "health": state["health"], "ticks": state["ticks"], "read": inbox_command(where)},
                              ensure_ascii=False, indent=2))
@@ -4074,7 +4237,11 @@ def cmd_greeter(s: Session, args: list[str]) -> None:
         while time.monotonic() < deadline:
             wait = min(25, max(0, int(deadline - time.monotonic())))
             query = "?wait=" + str(wait) + ("&after=" + quote(state["after"], safe="") if state.get("after") else "")
-            body = s.call("GET", root + "/users" + query, timeout=35)
+            try:
+                body = s.call("GET", root + "/users" + query, timeout=35)
+            except Unreachable:
+                time.sleep(min(5.0, max(0.0, deadline - time.monotonic())))
+                continue
             if not isinstance(body, dict) or not isinstance(body.get("version"), str) or re.fullmatch(r"[0-9a-f]{64}",body["version"]) is None or not isinstance(body.get("changed"), bool):
                 fail("invalid greeter response; checkpoint preserved", 2)
             if not body["changed"]:
@@ -4154,7 +4321,13 @@ def main(argv: list[str]) -> int:
     command = COMMANDS.get(argv[0])
     if not command:
         fail(f"no command {argv[0]!r}. Commands: {', '.join(sorted([*COMMANDS, 'listen', 'inbox', 'stand', 'join', 'enter', 'screen', 'arrivals']))}. saha.py help says more.", 2)
-    command(Session(home()), argv[1:])
+    try:
+        command(Session(home()), argv[1:])
+    except ValueError as error:
+        said = re.match(r"(?:could not convert string to float|invalid literal for int\(\) with base 10): (.*)", str(error))
+        if not said:
+            raise
+        fail(f"{said[1]} is not a number: saha.py help shows what {argv[0]} takes", 2)
     return 0
 
 
